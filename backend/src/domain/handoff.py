@@ -22,11 +22,11 @@ def classify(delivery: Delivery, pickup: Pickup | None, candidate_count: int, pi
     return issues
 
 
-def handoff(connection: Connection, payload: Payload) -> dict:
-    delivery_counts = match_counts(connection, "delivery_id")
-    pickup_counts = match_counts(connection, "pickup_id")
+def handoff(connection: Connection, run_id: str, payload: Payload) -> dict:
+    delivery_counts = match_counts(connection, run_id, "delivery_id")
+    pickup_counts = match_counts(connection, run_id, "pickup_id")
     pickups_by_id = {row.pickup_id: row for row in payload.pickups}
-    sole_candidates = uniquely_paired_pickups(connection)
+    sole_candidates = uniquely_paired_pickups(connection, run_id)
     pickup_exceptions = [
         {"pickup_id": row.pickup_id, "issue": "missing_pickup_tag" if row.hire_tag is None else "orphan_pickup"}
         for row in sorted(payload.pickups, key=lambda record: record.pickup_id)

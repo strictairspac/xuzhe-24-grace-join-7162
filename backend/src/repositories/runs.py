@@ -5,6 +5,7 @@ from src.database import engine
 from src.encoding import checksum, new_id, now_ms
 from src.models import inputs, results, runs
 from src.repositories.audit import record
+from src.domain.workspace import purge_run_work
 
 
 public = [column for column in runs.c if column.name not in {"claim", "lease_at_ms"}]
@@ -37,6 +38,8 @@ def claim_next():
                 status=Status.FAILED, finished_at_ms=now, claim=None, lease_at_ms=None,
                 error="Execution lease expired repeatedly",
             ))
+            # 终态 run 的持久化工作区可以安全回收。
+            purge_run_work(connection, row["id"])
             record(connection, row["actor"], Action.COMPLETE, row["id"])
             return None
         claim = new_id()
@@ -47,22 +50,38 @@ def claim_next():
         return row["id"], claim, row["actor"], payload
 
 
+def _terminalize(connection, run_id: str, claim: str, error) -> bool:
+    statement = runs.update().where(
+        runs.c.id == run_id, runs.c.claim == claim, runs.c.status == Status.RUNNING,
+    ).values(
+        status=Status.FAILED if error else Status.SUCCEEDED, finished_at_ms=now_ms(),
+        claim=None, lease_at_ms=None, error=error,
+    )
+    return connection.execute(statement).rowcount == 1
+
+
 def finish(run_id: str, claim: str, actor: str, evidence=None, error=None) -> bool:
     with engine.begin() as connection:
-        statement = runs.update().where(
-            runs.c.id == run_id, runs.c.claim == claim, runs.c.status == Status.RUNNING,
-        ).values(
-            status=Status.FAILED if error else Status.SUCCEEDED, finished_at_ms=now_ms(),
-            claim=None, lease_at_ms=None, error=error,
-        )
-        if connection.execute(statement).rowcount != 1:
+        if not _terminalize(connection, run_id, claim, error):
             return False
         if error is None:
             connection.execute(results.insert().values(
                 run_id=run_id, checksum=checksum(evidence), evidence=evidence,
             ))
+        else:
+            purge_run_work(connection, run_id)
         record(connection, actor, Action.COMPLETE, run_id)
         return True
+
+
+def mark_failed(run_id: str, claim: str, actor: str, error: str) -> bool:
+    """业务异常终止当前领取；若租约仍有效则置为 failed 并回收工作区。"""
+    return finish(run_id, claim, actor, error=error)
+
+
+def purge_work(run_id: str) -> None:
+    with engine.begin() as connection:
+        purge_run_work(connection, run_id)
 
 
 def get_run(run_id: str):
